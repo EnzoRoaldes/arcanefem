@@ -45,11 +45,14 @@ startInit()
   m_coarse->dofs_on_nodes.initialize(m_coarse->mesh, 1);
   m_coarse->matrix_format = options()->matrixFormatC();
 
+  CoarseMeshGpu m_coarse_gpu;
+
   if (fine_mesh) {
     auto* gpu_runner = subDomain()->acceleratorMng()->defaultRunner();
     m_fine = std::make_unique<MeshState>(fine_mesh, traceMng(), *gpu_runner);
     m_fine->dofs_on_nodes.initialize(m_fine->mesh, 1);
     m_fine->matrix_format = options()->matrixFormatF();
+    _copyCoarseMeshToGpu(*m_coarse, m_fine->queue);
   }
 
 
@@ -633,6 +636,47 @@ _setInitialGuess(MeshState& fine, MeshState& coarse) {
     solution[node_dof.dofId(node, 0)] = coarse_solution[coarse_node_dof.dofId(node, 0)];
   }
   solution.synchronize();
+}
+
+
+void FemModulePoissonTest::
+_copyCoarseMeshToGpu(MeshState& coarse, ax::RunQueue& gpu_queue)
+{
+  coarse.queue.barrier();
+
+  // Taille permettant d'utiliser les localId comme indices,
+  // même si leur numérotation comporte des trous.
+  const Int32 node_capacity =
+      coarse.mesh->nodeFamily()->maxLocalId();
+  const Int32 cell_capacity =
+      coarse.mesh->cellFamily()->maxLocalId();
+
+  NumArray<Real3, MDDim1> coordinates_cpu{eMemoryRessource::Host};
+  NumArray<Int32, MDDim2> cell_nodes_cpu{eMemoryRessource::Host};
+
+  coordinates_cpu.resize(node_capacity);
+  cell_nodes_cpu.resize(cell_capacity, 4);
+
+  ENUMERATE_(Node, inode, coarse.mesh->allNodes()) {
+    Node node = *inode;
+    coordinates_cpu(node.localId()) = coarse.node_coord[node];
+  }
+
+  ENUMERATE_(Cell, icell, coarse.mesh->allCells()) {
+    Cell cell = *icell;
+
+    if (cell.nbNode() != 4)
+      ARCANE_FATAL("Expected Quad4 cells");
+
+    for (Int32 j = 0; j < 4; ++j)
+      cell_nodes_cpu(cell.localId(), j) = cell.node(j).localId();
+  }
+
+  // Allocation/redimensionnement et copie CPU -> GPU.
+  m_coarse_gpu.coordinates.copy(coordinates_cpu, &gpu_queue);
+  m_coarse_gpu.cell_nodes.copy(cell_nodes_cpu, &gpu_queue);
+
+  gpu_queue.barrier();
 }
 
 

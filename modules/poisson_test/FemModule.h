@@ -110,7 +110,7 @@ struct CoarseMeshGpu
 {
   NumArray<Real3, MDDim1> coordinates{eMemoryRessource::Device};
   NumArray<Int32, MDDim2> cell_nodes{eMemoryRessource::Device};
-}
+};
 ///
 
 
@@ -139,6 +139,8 @@ class FemModulePoissonTest
   ///
   std::unique_ptr<MeshState> m_fine;
   std::unique_ptr<MeshState> m_coarse;
+
+  CoarseMeshGpu m_coarse_gpu;
   ///
 
   // BSRFormat m_bsr_format;
@@ -190,6 +192,7 @@ class FemModulePoissonTest
   void _assembleBilinear(MeshState& s, const std::function<RealMatrix<N, N>(const Cell&)>& compute_element_matrix);
 
   void _setInitialGuess(MeshState& fine, MeshState& coarse);
+  void _copyCoarseMeshToGpu(MeshState& coarse, ax::RunQueue& gpu_queue);
 };
 
 #endif
