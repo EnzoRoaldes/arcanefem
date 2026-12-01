@@ -146,18 +146,6 @@ compute()
     m_coarse->linear_system.setSolverCommandLineArguments(args);
   }
 
-  if (m_fine) {
-    if (m_fine->matrix_format == "BSR" || m_fine->matrix_format == "AF-BSR") {
-      bool use_csr_in_linear_system = is_change_format_supported || (name == "HypreLinearSystem");
-      if (m_fine->matrix_format == "BSR")
-        m_fine->bsr_format.initialize(m_fine->mesh, 1, use_csr_in_linear_system, 0);
-      else
-        m_fine->bsr_format.initialize(m_fine->mesh, 1, use_csr_in_linear_system, 1);
-      m_fine->bsr_format.computeSparsity();
-    }
-    _doStationarySolve(*m_fine);
-  }
-
   if (m_coarse->matrix_format == "BSR" || m_coarse->matrix_format == "AF-BSR") {
     bool use_csr_in_linear_system = is_change_format_supported || (name == "HypreLinearSystem");
     if (m_coarse->matrix_format == "BSR")
@@ -168,6 +156,22 @@ compute()
   }
 
   _doStationarySolve(*m_coarse);
+
+  
+  if (m_fine) {
+    // transférer la solution coarse à fine
+    // _transferCoarseSolutionToFine(); PAS ENCORE
+
+    if (m_fine->matrix_format == "BSR" || m_fine->matrix_format == "AF-BSR") {
+      bool use_csr_in_linear_system = is_change_format_supported || (name == "HypreLinearSystem");
+      if (m_fine->matrix_format == "BSR")
+        m_fine->bsr_format.initialize(m_fine->mesh, 1, use_csr_in_linear_system, 0);
+      else
+        m_fine->bsr_format.initialize(m_fine->mesh, 1, use_csr_in_linear_system, 1);
+      m_fine->bsr_format.computeSparsity();
+    }
+    _doStationarySolve(*m_fine);
+  }
 
   elapsedTime = platform::getRealTime() - elapsedTime;
   ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(), "compute", elapsedTime);
@@ -199,6 +203,9 @@ _doStationarySolve(MeshState& s)
   }
 
   if(m_solve_linear_system){
+    if (&s == m_fine.get())
+      _setInitialGuess(s, *m_coarse);
+
     _solve(s);
     _updateVariables(s);
   }
@@ -554,8 +561,6 @@ _updateVariables(MeshState& s)
     ENUMERATE_ (Node, inode, s.mesh->ownNodes()) {
       Node node = *inode;
       s.u[node] = dof_u[node_dof.dofId(node, 0)];
-      if (node.localId() < 10)
-        info() << "s.u= " << s.u[node];
     }
   }
 
@@ -605,6 +610,31 @@ _updateVariables(MeshState& s)
 //   elapsedTime = platform::getRealTime() - elapsedTime;
 //   ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"result-validation", elapsedTime);
 // }
+
+/*---------------------------------------------------------------------------*/
+/**
+ * @brief Initialize new initial guess for fine mesh
+ */
+/*---------------------------------------------------------------------------*/
+
+void FemModulePoissonTest::
+_setInitialGuess(MeshState& fine, MeshState& coarse) {
+  coarse.queue.barrier();
+  fine.queue.barrier();
+  // AJOUTER LA PROLONGATION DE COARSE VERS FINE
+  // pour l'instant on considère même grille et 1 CPU vers 1 GPU
+  VariableDoFReal& coarse_solution = coarse.linear_system.solutionVariable();
+  auto coarse_node_dof(coarse.dofs_on_nodes.nodeDoFConnectivityView());
+  VariableDoFReal& solution = fine.linear_system.solutionVariable();
+  auto node_dof(fine.dofs_on_nodes.nodeDoFConnectivityView());
+  solution.fill(0.0);
+  ENUMERATE_ (Node, inode, fine.mesh->ownNodes()) {
+    Node node = *inode;
+    solution[node_dof.dofId(node, 0)] = coarse_solution[coarse_node_dof.dofId(node, 0)];
+  }
+  solution.synchronize();
+}
+
 
 /*---------------------------------------------------------------------------*/
 /*---------------------------------------------------------------------------*/

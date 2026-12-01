@@ -105,6 +105,12 @@ struct MeshState
   MeshState& operator=(MeshState&&) = delete;
   MeshState& operator=(const MeshState&) = delete;
 };
+
+struct CoarseMeshGpu
+{
+  NumArray<Real3, MDDim1> coordinates{eMemoryRessource::Device};
+  NumArray<Int32, MDDim2> cell_nodes{eMemoryRessource::Device};
+}
 ///
 
 
@@ -182,6 +188,8 @@ class FemModulePoissonTest
   // RealMatrix<27, 27> _computeElementMatrixHexa27(Cell cell);
   template <int N>
   void _assembleBilinear(MeshState& s, const std::function<RealMatrix<N, N>(const Cell&)>& compute_element_matrix);
+
+  void _setInitialGuess(MeshState& fine, MeshState& coarse);
 };
 
 #endif
