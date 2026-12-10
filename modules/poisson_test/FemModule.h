@@ -51,6 +51,14 @@
 #include <arcane/core/VariableBuildInfo.h>
 #include <arcane/accelerator/core/Runner.h>
 #include <arcane/accelerator/core/RunQueue.h>
+#include <cmath>
+
+///////
+#include <arcane/core/IPostProcessorWriter.h>
+#include <arcane/core/IVariableMng.h>
+#include <arcane/core/ServiceBuilder.h>
+#include <arcane/core/VariableCollection.h>
+#include <arcane/core/ItemGroup.h>
 ///
 
 /*---------------------------------------------------------------------------*/
@@ -106,11 +114,104 @@ struct MeshState
   MeshState& operator=(const MeshState&) = delete;
 };
 
-struct CoarseMeshGpu
+struct CoarseCellNodes
 {
-  NumArray<Real3, MDDim1> coordinates{eMemoryRessource::Device};
-  NumArray<Int32, MDDim2> cell_nodes{eMemoryRessource::Device};
+  // UID des noeuds sur le maillage fin
+  Int64 bottom_left;
+  Int64 bottom_right;
+  Int64 top_right;
+  Int64 top_left;
 };
+
+struct CartesianGridInfo
+{
+  Int64 nx = 0;
+  Int64 ny = 0;
+
+  Real x_min = 0.0;
+  Real x_max = 0.0;
+  Real y_min = 0.0;
+  Real y_max = 0.0;
+
+  Real dx() const
+  {
+    return (x_max - x_min) / static_cast<Real>(nx);
+  }
+
+  Real dy() const
+  {
+    return (y_max - y_min) / static_cast<Real>(ny);
+  }
+};
+
+struct ProlongationInfo
+{
+  CartesianGridInfo coarse;
+  CartesianGridInfo fine;
+
+  Int64 rx() const
+  {
+    return fine.nx / coarse.nx;
+  }
+
+  Int64 ry() const
+  {
+    return fine.ny / coarse.ny;
+  }
+};
+///
+
+/*---------------------------------------------------------------------------*/
+/**
+ * @brief Retrouve le noeud parents dans le maillage Coarse
+ *
+ * Calcul la position en fonction de x_min, y_min du domaine Omega
+ * de dx et dy la dimension des cellules sur le maillage coarse
+ * nx et ny, le nombre de cellules dans le maillage coarse
+ */
+/*---------------------------------------------------------------------------*/
+ARCCORE_HOST_DEVICE inline Int64
+findFirstCoarseParent(const Real3& position, Real x_min, Real y_min, Real coarse_dx, Real coarse_dy, Real coarse_nx, Real coarse_ny)
+{
+  Int64 i = static_cast<Int64>(
+      ::floor((position.x - x_min) / coarse_dx));
+
+  Int64 j = static_cast<Int64>(
+      ::floor((position.y - y_min) / coarse_dy));
+  if (i < 0)
+    i = 0;
+  else if (i >= coarse_nx)
+    i = coarse_nx - 1;
+
+  if (j < 0)
+    j = 0;
+  else if (j >= coarse_ny)
+    j = coarse_ny - 1;
+
+  return i + j * static_cast<Int64>(coarse_nx);
+}
+
+ARCCORE_HOST_DEVICE inline Int32
+getInterpolationRow(const Real3& position, Int64 coarse_cell_id, Int64 coarse_nx, Real x_min, Real y_min, Real coarse_dx, Real coarse_dy, Int32 rx, Int32 ry)
+{
+  const Int64 i = coarse_cell_id % coarse_nx;
+  const Int64 j = coarse_cell_id / coarse_nx;
+
+  const Real x0 = x_min + i * coarse_dx;
+  const Real y0 = y_min + j * coarse_dy;
+
+  Int32 p = static_cast<Int32>(
+    ::floor((position.x - x0) * rx / coarse_dx + 0.5));
+  Int32 q = static_cast<Int32>(
+    ::floor((position.y - y0) * ry / coarse_dy + 0.5));
+
+  if (p < 0) p = 0;
+  if (p > rx) p = rx;
+  if (q < 0) q = 0;
+  if (q > ry) q = ry;
+
+  return p + (rx + 1) * q;
+}
 ///
 
 
@@ -133,14 +234,25 @@ class FemModulePoissonTest
 
   void _assembleBilinearOperator(MeshState& s);
   void _assembleLinearOperatorGpu(MeshState& s);
+  ///
+  void _applyProlongation(MeshState& coarse, MeshState& fine);
+  ///
 
  private:
 
   ///
-  std::unique_ptr<MeshState> m_fine;
   std::unique_ptr<MeshState> m_coarse;
+  std::unique_ptr<MeshState> m_fine;
 
-  CoarseMeshGpu m_coarse_gpu;
+  NumArray<Real, MDDim2> m_coarse_values_gpu{
+    eMemoryRessource::Device // unified memory
+  };
+
+  NumArray<Real, MDDim2> m_prolongation_weights{
+    eMemoryRessource::Device // unified memory
+  };
+
+  ProlongationInfo m_prolongation_info;
   ///
 
   // BSRFormat m_bsr_format;
@@ -191,8 +303,13 @@ class FemModulePoissonTest
   template <int N>
   void _assembleBilinear(MeshState& s, const std::function<RealMatrix<N, N>(const Cell&)>& compute_element_matrix);
 
+  ///
+  void _initializeProlongationInfo(MeshState& coarse, MeshState& fine);
   void _setInitialGuess(MeshState& fine, MeshState& coarse);
-  void _copyCoarseMeshToGpu(MeshState& coarse, ax::RunQueue& gpu_queue);
+  void _buildProlongation(MeshState& fine);
+  void _transferCoarseSolutionToGpu(MeshState& coarse, MeshState& fine);     
+  void _writeVtkHdf(MeshState& fine);             
+  ///
 };
 
 #endif
