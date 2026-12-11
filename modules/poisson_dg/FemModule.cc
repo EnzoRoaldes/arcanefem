@@ -13,16 +13,20 @@
 
 #include "FemModule.h"
 
+#include <arcane/accelerator/NumArrayViews.h>
+#include <arcane/accelerator/RunCommandEnumerate.h>
+#include <arcane/accelerator/Scan.h>
+#include <arcane/core/UnstructuredMeshConnectivity.h>
+
 /*---------------------------------------------------------------------------*/
 /**
  * @brief Initializes the FemModulePoisson at the start of the simulation.
  *
  * This method is run at the beginning of simulation and performs the
  * following tasks:
- *  1. Initializes the DoF connectivity for P1 DG elements (3 per cell).
+ *  1. Initializes the DoF connectivity for scalar P1 DG elements.
  *  2. Reads configuration options for matrix format, assembly, solving, 
  *     and validation.
- *  3. Builds cell-cell connectivity if using CSR format.
  */
 /*---------------------------------------------------------------------------*/
 
@@ -56,24 +60,6 @@ startInit()
   m_cross_validation = options()->hasSolutionComparisonFile();
   m_petsc_flags = options()->petscFlags();
 
-  // Build cell-cell connectivity if using CSR format for efficient assembly
-  if (m_matrix_format == "CSR") {
-    IItemFamily* cell_family = mesh()->cellFamily();
-    auto* cn = new mesh::IncrementalItemConnectivity(cell_family, cell_family, "NeighbourCellCell");
-    ENUMERATE_CELL (icell, allCells()) {
-      Cell cell = *icell;
-      cn->notifySourceItemAdded(cell);
-      for (Face face : cell.faces()) {
-        if (face.nbCell() != 2)
-          continue;
-        Cell opposite_cell = face.oppositeCell(cell);
-        if (!opposite_cell.null())
-          cn->addConnectedItem(cell, opposite_cell);
-      }
-    }
-    m_cell_cell_connectivity_view = cn->connectivityView();
-  }
-
   elapsedTime = platform::getRealTime() - elapsedTime;
   ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(), "initialize", elapsedTime);
 }
@@ -102,7 +88,16 @@ compute()
   info() << "[ArcaneFem-Info] Matrix format used " << m_matrix_format;
   m_linear_system.reset();
   m_linear_system.setLinearSystemFactory(options()->linearSystem());
-  m_linear_system.initialize(subDomain(), acceleratorMng()->defaultRunner(), m_dof_family, "Solver");
+
+  const String ls_service = options()->linearSystem.serviceName();
+  const eLinearSystemMatrixFormat ls_format = m_matrix_format == "CSR" ? eLinearSystemMatrixFormat::Csr : eLinearSystemMatrixFormat::DoK;
+  if (ls_service == "PetscLinearSystem" || ls_service == "HypreLinearSystem" ||
+      ls_service == "AlephLinearSystem" || ls_service == "AlinaLinearSystem") {
+    m_linear_system.initialize(subDomain(), acceleratorMng()->defaultRunner(), m_dof_family, "Solver", ls_format);
+  }
+  else {
+    m_linear_system.initialize(subDomain(), acceleratorMng()->defaultRunner(), m_dof_family, "Solver");
+  }
 
   if (m_petsc_flags != NULL) {
     CommandLineArguments args = ArcaneFemFunctions::GeneralFunctions::getPetscFlagsFromCommandline(m_petsc_flags);
@@ -169,6 +164,108 @@ _getMaterialParameters()
 
 /*---------------------------------------------------------------------------*/
 /**
+ * @brief Builds the CSR sparsity pattern for the DG matrix.
+ */
+/*---------------------------------------------------------------------------*/
+
+void FemModulePoisson::
+_buildCsrSparsity()
+{
+  if (m_matrix_format != "CSR") {
+    debug() << "[ArcaneFem-Info] Skipping _buildCsrSparsity() as matrix format is not CSR.";
+    return;
+  }
+
+  info() << "[ArcaneFem-Info] Started module _buildCsrSparsity()";
+  Real elapsedTime = platform::getRealTime();
+
+  const UnstructuredMeshConnectivityView connectivity(mesh());
+  const auto cell_face = connectivity.cellFace();
+  const auto face_cell = connectivity.faceCell();
+  const auto cell_dof = m_dofs_on_cells.cellDoFConnectivityView();
+  const Int32 nb_dof_per_cell = m_nb_dof_per_cell;
+  const Int32 nb_dof = m_dof_family->nbItem();
+
+  RunQueue queue = subDomain()->acceleratorMng()->queue();
+  NumArray<Int32, MDDim1> row_sizes(queue.memoryResource());
+  NumArray<Int32, MDDim1> rows_index(queue.memoryResource());
+  row_sizes.resize(nb_dof + 1);
+  rows_index.resize(nb_dof + 1);
+
+  // Compute the number of non-zero entries for each row in the CSR matrix
+  row_sizes[nb_dof] = 0;
+  {
+    auto command = makeCommand(queue);
+    auto out_row_sizes = Accelerator::viewOut(command, row_sizes);
+    command << RUNCOMMAND_ENUMERATE(CellLocalId, cell_id, allCells())
+    {
+      Int32 nb_cell_blocks = 1;
+      for (FaceLocalId face_id : cell_face.faceIds(cell_id)) {
+        if (face_cell.nbCell(face_id) != 2)
+          continue;
+
+        const CellLocalId first_cell = face_cell.cellId(face_id, 0);
+        const CellLocalId neighbor = first_cell == cell_id ? face_cell.cellId(face_id, 1) : first_cell;
+        if (!neighbor.isNull())
+          ++nb_cell_blocks;
+      }
+      for (DoFLocalId row : cell_dof.dofIds(cell_id))
+        out_row_sizes[row] = nb_cell_blocks * nb_dof_per_cell;
+    };
+  }
+
+  // Perform an exclusive scan to compute the starting index for each row in the CSR matrix
+  Accelerator::Scanner<Int32> scanner;
+  scanner.exclusiveSum(&queue, row_sizes.to1DSmallSpan(), rows_index.to1DSmallSpan());
+  queue.barrier();
+
+  // Allocate memory for the column indices of the CSR matrix
+  NumArray<Int32, MDDim1> columns(queue.memoryResource());
+  columns.resize(rows_index[nb_dof]);
+  {
+    auto command = makeCommand(queue);
+    auto in_rows_index = Accelerator::viewIn(command, rows_index);
+    auto out_columns = Accelerator::viewOut(command, columns);
+    command << RUNCOMMAND_ENUMERATE(CellLocalId, cell_id, allCells())
+    {
+      const auto cell_dofs = cell_dof.dofIds(cell_id);
+      for (DoFLocalId row : cell_dofs) {
+        Int32 column_index = in_rows_index[row];
+        for (DoFLocalId column : cell_dofs)
+          out_columns[column_index++] = column;
+      }
+
+      Int32 block_offset = nb_dof_per_cell;
+      for (FaceLocalId face_id : cell_face.faceIds(cell_id)) {
+        if (face_cell.nbCell(face_id) != 2)
+          continue;
+
+        const CellLocalId first_cell = face_cell.cellId(face_id, 0);
+        const CellLocalId neighbor = first_cell == cell_id ? face_cell.cellId(face_id, 1) : first_cell;
+        if (neighbor.isNull())
+          continue;
+
+        const auto neighbor_dofs = cell_dof.dofIds(neighbor);
+        for (DoFLocalId row : cell_dofs) {
+          Int32 column_index = in_rows_index[row] + block_offset;
+          for (DoFLocalId column : neighbor_dofs)
+            out_columns[column_index++] = column;
+        }
+        block_offset += nb_dof_per_cell;
+      }
+    };
+  }
+  queue.barrier();
+
+  // Initialize the CSR matrix with the computed sparsity pattern
+  m_csr_matrix.initialize(m_dof_family, std::move(rows_index), std::move(columns), queue);
+
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(), "build-csr-sparsity", elapsedTime);
+}
+
+/*---------------------------------------------------------------------------*/
+/**
  * @brief Assembles the FEM linear system (matrix and RHS) for the Poisson 
  * problem using DG formulation.
  */
@@ -184,8 +281,7 @@ _assembleLinearSystem()
   VariableDoFReal& rhs_values = m_linear_system.rhsVariable();
   rhs_values.fill(0.0);
 
-  if (m_matrix_format == "CSR")
-    _buildCsrSparsity();
+  _buildCsrSparsity();
 
   auto add_matrix_value = [&](DoFLocalId row, DoFLocalId column, Real value) {
     if (m_matrix_format == "CSR")
@@ -199,7 +295,7 @@ _assembleLinearSystem()
   UniqueArray<QuadraturePoint> quadrature;
 
   // Volume terms: (∇v, ∇u)_K and (v,f)_K.
-  ENUMERATE_ (Cell, icell, allCells()) {
+  ENUMERATE_ (Cell, icell, ownCells()) {
     Cell cell = *icell;
     Real3 centroid = ArcaneFemFunctions::MeshOperation::computeCentroid(cell, m_node_coord);
     m_compute_cell_quadrature(cell, m_node_coord, quadrature);
@@ -229,6 +325,11 @@ _assembleLinearSystem()
 
     Cell cell_i = face.cell(0);
     Cell cell_j = face.cell(1);
+    const bool own_i = cell_i.isOwn();
+    const bool own_j = cell_j.isOwn();
+    if (!own_i && !own_j)
+      continue;
+
     Real3 center_i = ArcaneFemFunctions::MeshOperation::computeCentroid(cell_i, m_node_coord);
     Real3 center_j = ArcaneFemFunctions::MeshOperation::computeCentroid(cell_j, m_node_coord);
     Real3 normal = m_compute_face_normal(face, cell_i, m_node_coord);
@@ -258,18 +359,22 @@ _assembleLinearSystem()
           // - <[[v]], {∇u·n}> = - <v_i - v_j, 0.5(∇u_i·n + ∇u_j·n)>
           // - <{∇v·n}, [[u]]> = - <0.5(∇v_i·n + ∇v_j·n), u_i - u_j>
           // + <σ[[v]], [[u]]> = <σ(v_i - v_j), u_i - u_j>
-          add_matrix_value(row_i, column_i, weight * (
-            -0.5 * phi_i[i] * grad_n[j] - 0.5 * grad_n[i] * phi_i[j]
-            + sigma * phi_i[i] * phi_i[j]));
-          add_matrix_value(row_i, column_j, weight * (
-            -0.5 * phi_i[i] * grad_n[j] + 0.5 * grad_n[i] * phi_j[j]
-            - sigma * phi_i[i] * phi_j[j]));
-          add_matrix_value(row_j, column_i, weight * (
-            0.5 * phi_j[i] * grad_n[j] - 0.5 * grad_n[i] * phi_i[j]
-            - sigma * phi_j[i] * phi_i[j]));
-          add_matrix_value(row_j, column_j, weight * (
-            0.5 * phi_j[i] * grad_n[j] + 0.5 * grad_n[i] * phi_j[j]
-            + sigma * phi_j[i] * phi_j[j]));
+          if (own_i) {
+            add_matrix_value(row_i, column_i, weight * (
+              -0.5 * phi_i[i] * grad_n[j] - 0.5 * grad_n[i] * phi_i[j]
+              + sigma * phi_i[i] * phi_i[j]));
+            add_matrix_value(row_i, column_j, weight * (
+              -0.5 * phi_i[i] * grad_n[j] + 0.5 * grad_n[i] * phi_j[j]
+              - sigma * phi_i[i] * phi_j[j]));
+          }
+          if (own_j) {
+            add_matrix_value(row_j, column_i, weight * (
+              0.5 * phi_j[i] * grad_n[j] - 0.5 * grad_n[i] * phi_i[j]
+              - sigma * phi_j[i] * phi_i[j]));
+            add_matrix_value(row_j, column_j, weight * (
+              0.5 * phi_j[i] * grad_n[j] + 0.5 * grad_n[i] * phi_j[j]
+              + sigma * phi_j[i] * phi_j[j]));
+          }
         }
       }
     }
@@ -290,6 +395,8 @@ _assembleLinearSystem()
       ENUMERATE_ (Face, iface, face_group) {
         Face face = *iface;
         Cell cell = face.cell(0);
+        if (!cell.isOwn())
+          continue;
         Real3 center = ArcaneFemFunctions::MeshOperation::computeCentroid(cell, m_node_coord);
         Real3 normal = m_compute_face_normal(face, cell, m_node_coord);
         Real grad_n[4];
@@ -328,6 +435,8 @@ _assembleLinearSystem()
       ENUMERATE_ (Face, iface, face_group) {
         Face face = *iface;
         Cell cell = face.cell(0);
+        if (!cell.isOwn())
+          continue;
         Real3 center = ArcaneFemFunctions::MeshOperation::computeCentroid(cell, m_node_coord);
 
         m_compute_face_quadrature(face, m_node_coord, quadrature);
@@ -348,56 +457,6 @@ _assembleLinearSystem()
 
   elapsedTime = platform::getRealTime() - elapsedTime;
   ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(), "lhs-matrix-assembly", elapsedTime);
-}
-
-/*---------------------------------------------------------------------------*/
-/**
- * @brief Builds the CSR sparsity pattern for the DG matrix.
- */
-/*---------------------------------------------------------------------------*/
-
-void FemModulePoisson::
-_buildCsrSparsity()
-{
-  auto cell_dof = m_dofs_on_cells.cellDoFConnectivityView();
-  CellInfoListView cells(mesh()->cellFamily());
-  const Int32 nb_dof = m_dof_family->nbItem();
-  Int32 nnz = 0;
-
-  ENUMERATE_CELL (icell, allCells()) {
-    Int32 nb_connected_cell = m_cell_cell_connectivity_view.nbCell(icell);
-    nnz += m_nb_dof_per_cell * m_nb_dof_per_cell * (1 + nb_connected_cell);
-  }
-
-  RunQueue queue = subDomain()->acceleratorMng()->queue();
-
-  NumArray<Int32, MDDim1> rows_index(queue.memoryResource());
-  NumArray<Int32, MDDim1> columns(queue.memoryResource());
-  rows_index.resize(nb_dof + 1);
-  columns.resize(nnz);
-
-  Int32 index = 0;
-  Int32 column_index = 0;
-  rows_index[0] = 0;
-  ENUMERATE_CELL (icell, allCells()) {
-    Cell cell = *icell;
-    for (Int32 i = 0; i < m_nb_dof_per_cell; ++i) {
-      DoFLocalId row_dof = cell_dof.dofId(cell, i);
-      for (Int32 j = 0; j < m_nb_dof_per_cell; ++j) {
-        DoFLocalId column_dof = cell_dof.dofId(cell, j);
-        columns[column_index++] = column_dof;
-      }
-      for (CellLocalId neighbor_cell_id : m_cell_cell_connectivity_view.cells(icell)) {
-        Cell neighbor_cell = cells[neighbor_cell_id];
-        for (Int32 j = 0; j < m_nb_dof_per_cell; ++j) {
-          DoFLocalId column_dof = cell_dof.dofId(neighbor_cell, j);
-          columns[column_index++] = column_dof;
-        }
-      }
-      rows_index[++index] = column_index;
-    }
-  }
-  m_csr_matrix.initialize(m_dof_family, std::move(rows_index), std::move(columns), queue);
 }
 
 /*---------------------------------------------------------------------------*/
