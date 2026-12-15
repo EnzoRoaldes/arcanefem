@@ -219,7 +219,6 @@ _doStationarySolve(MeshState& s)
   }
 
   if(m_solve_linear_system){
-    // _gatherCoarseSolution(*m_coarse);
 
     // if(m_initial_guess)
       if (&s == m_fine.get())
@@ -644,6 +643,9 @@ _updateVariables(MeshState& s)
 void FemModulePoissonTest::
 _setInitialGuess(MeshState& fine, MeshState& coarse) 
 {
+  info() << "[ArcaneFem-Info] Started module _setInitialGuess()";
+  Real elapsedTime = platform::getRealTime();
+  
   coarse.queue.barrier();
   fine.queue.barrier();
   
@@ -657,12 +659,19 @@ _setInitialGuess(MeshState& fine, MeshState& coarse)
   // 1. transfert de coarse.linear_system.solutionVariable() sur GPU
   _transferCoarseSolutionToGpu(fine);
   _applyProlongation(coarse, fine);
+
+  info() << "[ArcaneFem-Info] Ended module _setInitialGuess()";
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"set-initial-guess", elapsedTime);
 }
 
 
 void FemModulePoissonTest::
 _applyProlongation(MeshState& coarse, MeshState& fine)
 {
+  info() << "[ArcaneFem-Info] Started module _applyProlongation()";
+  Real elapsedTime = platform::getRealTime();
+
   coarse.queue.barrier();
   fine.queue.barrier();
 
@@ -729,12 +738,19 @@ _applyProlongation(MeshState& coarse, MeshState& fine)
 
   fine.queue.barrier();
   solution.synchronize();
+
+  info() << "[ArcaneFem-Info] Ended module _applyProlongation()";
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"apply-interpolation", elapsedTime);
 }
 
 
 void FemModulePoissonTest::
 _buildProlongation(MeshState& fine)
 {
+  info() << "[ArcaneFem-Info] Started module _buildProlongation()";
+  Real elapsedTime = platform::getRealTime();
+
   const Int32 rx = m_prolongation_info.rx();
   const Int32 ry = m_prolongation_info.ry();
   const Int32 nb_x = rx + 1;
@@ -767,19 +783,33 @@ _buildProlongation(MeshState& fine)
 
   // Le tableau CPU temporaire doit rester vivant jusqu'à la fin.
   fine.queue.barrier();
+
+  info() << "[ArcaneFem-Info] Ended module _buildProlongation()";
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"build-interpolation", elapsedTime);
 }
 
 
 void FemModulePoissonTest::
 _transferCoarseSolutionToGpu(MeshState& fine)
 {
+  info() << "[ArcaneFem-Info] Started module _transferCoarseSolutionToGpu()";
+  Real elapsedTime = platform::getRealTime();
+
   m_coarse_values_gpu.copy(m_coarse_values_cpu, &fine.queue);
   fine.queue.barrier();
+
+  info() << "[ArcaneFem-Info] Ended module _transferCoarseSolutionToGpu()";
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"transfer-coarse2fine", elapsedTime);
 }
 
 void FemModulePoissonTest::
 _initializeProlongationInfo(MeshState& coarse, MeshState* fine)
 {
+  info() << "[ArcaneFem-Info] Started module _initializeProlongationInfo()";
+  Real elapsedTime = platform::getRealTime();
+
   auto readGridInfo = [](IMesh* mesh) -> CartesianGridInfo
   {
     auto* mesh_info =
@@ -817,6 +847,10 @@ _initializeProlongationInfo(MeshState& coarse, MeshState* fine)
     info() << "Refinement : rx=" << m_prolongation_info.rx()
            << ", ry=" << m_prolongation_info.ry();
   }
+
+  info() << "[ArcaneFem-Info] Ended module _initializeProlongationInfo()";
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"init-interpolation", elapsedTime);
 }
 
 
@@ -824,7 +858,8 @@ void FemModulePoissonTest::
 _gatherCoarseSolution(MeshState& coarse)
 {
   info() << "[ArcaneFem-Info] Started module _gatherCoarseSolution()";
-  
+  Real elapsedTime = platform::getRealTime();
+
   auto* pm = coarse.mesh->parallelMng();
   const Int32 rank = pm->commRank();
   const Int32 root = 0;
@@ -890,6 +925,10 @@ _gatherCoarseSolution(MeshState& coarse)
       m_coarse_values_cpu(i, j) = gathered_values[k];
     }
   }
+
+  info() << "[ArcaneFem-Info] Ended module _gatherCoarseSolution()";
+  elapsedTime = platform::getRealTime() - elapsedTime;
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"gather-coarse", elapsedTime);
 }
 
 
