@@ -61,8 +61,11 @@ startInit()
     m_fine = std::make_unique<MeshState>(fine_mesh, traceMng(), *gpu_runner);
     m_fine->dofs_on_nodes.initialize(m_fine->mesh, 1);
     m_fine->matrix_format = options()->matrixFormatF();
+  }
 
-    _initializeProlongationInfo(*m_coarse, *m_fine);
+  _initializeProlongationInfo(*m_coarse, m_fine.get());
+
+  if (m_fine) {
     _buildProlongation(*m_fine);
   }
 
@@ -171,7 +174,9 @@ compute()
 
   _doStationarySolve(*m_coarse);
 
-  
+  if (m_solve_linear_system)
+  _gatherCoarseSolution(*m_coarse);
+
   if (m_fine) {
     if (m_fine->matrix_format == "BSR" || m_fine->matrix_format == "AF-BSR") {
       bool use_csr_in_linear_system = is_change_format_supported || (name == "HypreLinearSystem");
@@ -214,14 +219,18 @@ _doStationarySolve(MeshState& s)
   }
 
   if(m_solve_linear_system){
-    if (&s == m_fine.get())
-      _setInitialGuess(s, *m_coarse);
+    // _gatherCoarseSolution(*m_coarse);
+
+    // if(m_initial_guess)
+      if (&s == m_fine.get())
+        _setInitialGuess(s, *m_coarse);
 
     _solve(s);
     _updateVariables(s);
-    _writeVtkHdf(s);
-  }
 
+    if (&s == m_fine.get())
+      _writeVtkHdf(s);
+  }
   
   // if(m_cross_validation){
   //   _validateResults(s);
@@ -646,7 +655,7 @@ _setInitialGuess(MeshState& fine, MeshState& coarse)
     ARCANE_FATAL("Cartesian mesh generation information unavailable");
 
   // 1. transfert de coarse.linear_system.solutionVariable() sur GPU
-  _transferCoarseSolutionToGpu(coarse, fine);
+  _transferCoarseSolutionToGpu(fine);
   _applyProlongation(coarse, fine);
 }
 
@@ -762,61 +771,27 @@ _buildProlongation(MeshState& fine)
 
 
 void FemModulePoissonTest::
-_transferCoarseSolutionToGpu(
-  MeshState& coarse, MeshState& fine)
+_transferCoarseSolutionToGpu(MeshState& fine)
 {
-  const Int32 coarse_nx = m_prolongation_info.coarse.nx;
-  const Int32 coarse_ny = m_prolongation_info.coarse.ny;
-  const Real coarse_dx = m_prolongation_info.coarse.dx();
-  const Real coarse_dy = m_prolongation_info.coarse.dy();
-  const Real  x_min     = m_prolongation_info.coarse.x_min;
-  const Real  y_min     = m_prolongation_info.coarse.y_min;
-
-  coarse.queue.barrier();
-  fine.queue.barrier();
-
-  NumArray<Real, MDDim2> values_cpu{
-    eMemoryRessource::Host
-  };
-  values_cpu.resize(coarse_nx + 1, coarse_ny + 1);
-
-  auto& solution = coarse.linear_system.solutionVariable();
-  auto node_dof = coarse.dofs_on_nodes.nodeDoFConnectivityView();
-
-  ENUMERATE_(Node, inode, coarse.mesh->ownNodes()) {
-    Node node = *inode;
-    const Real3 position = coarse.node_coord[node];
-
-    const Int64 i = static_cast<Int64>(
-      std::llround((position.x - x_min) / coarse_dx));
-    const Int64 j = static_cast<Int64>(
-      std::llround((position.y - y_min) / coarse_dy));
-
-    values_cpu(i, j) = solution[node_dof.dofId(node, 0)];
-  }
-
-  // copie simple car même MPI
-  m_coarse_values_gpu.copy(values_cpu, &fine.queue);
-
-  // Fin de la copie avant destruction du tableau CPU.
+  m_coarse_values_gpu.copy(m_coarse_values_cpu, &fine.queue);
   fine.queue.barrier();
 }
 
 void FemModulePoissonTest::
-_initializeProlongationInfo(MeshState& coarse, MeshState& fine)
+_initializeProlongationInfo(MeshState& coarse, MeshState* fine)
 {
   auto readGridInfo = [](IMesh* mesh) -> CartesianGridInfo
   {
     auto* mesh_info =
       ICartesianMeshGenerationInfo::getReference(mesh, false);
 
-    const auto counts = mesh_info->globalNbCells();
+    const auto nb_cells = mesh_info->globalNbCells();
     const Real3 origin = mesh_info->globalOrigin();
     const Real3 length = mesh_info->globalLength();
 
     CartesianGridInfo grid;
-    grid.nx = counts[0];
-    grid.ny = counts[1];
+    grid.nx = nb_cells[0];
+    grid.ny = nb_cells[1];
 
     grid.x_min = origin.x;
     grid.x_max = origin.x + length.x;
@@ -827,35 +802,110 @@ _initializeProlongationInfo(MeshState& coarse, MeshState& fine)
   };
 
   const CartesianGridInfo c = readGridInfo(coarse.mesh);
-  const CartesianGridInfo f = readGridInfo(fine.mesh);
-
   m_prolongation_info.coarse = c;
-  m_prolongation_info.fine = f;
-
+  
   //verif
   info() << "Coarse : nx=" << c.nx << ", ny=" << c.ny
          << ", dx=" << c.dx() << ", dy=" << c.dy();
 
-  info() << "Fine : nx=" << f.nx << ", ny=" << f.ny
-         << ", dx=" << f.dx() << ", dy=" << f.dy();
-
-  info() << "Refinement : rx=" << m_prolongation_info.rx()
-         << ", ry=" << m_prolongation_info.ry();
+  if (fine) {
+    const CartesianGridInfo f = readGridInfo(fine->mesh);
+    m_prolongation_info.fine = f;
+    info() << "Fine : nx=" << f.nx << ", ny=" << f.ny
+           << ", dx=" << f.dx() << ", dy=" << f.dy();
+  
+    info() << "Refinement : rx=" << m_prolongation_info.rx()
+           << ", ry=" << m_prolongation_info.ry();
+  }
 }
 
 
+void FemModulePoissonTest::
+_gatherCoarseSolution(MeshState& coarse)
+{
+  info() << "[ArcaneFem-Info] Started module _gatherCoarseSolution()";
+  
+  auto* pm = coarse.mesh->parallelMng();
+  const Int32 rank = pm->commRank();
+  const Int32 root = 0;
+
+  const auto& grid = m_prolongation_info.coarse;
+
+  const Int64 nx = grid.nx;
+  const Int64 ny = grid.ny;
+
+  const Real x_min = grid.x_min;
+  const Real y_min = grid.y_min;
+
+  const Real dx = grid.dx();
+  const Real dy = grid.dy();
+
+  UniqueArray<Int64> local_ids;
+  UniqueArray<Real> local_values;
+
+  local_ids.reserve(coarse.mesh->ownNodes().size());
+  local_values.reserve(coarse.mesh->ownNodes().size());
+
+  ENUMERATE_(Node, inode, coarse.mesh->ownNodes()) {
+    Node node = *inode;
+
+    const Real3 position = coarse.node_coord[node];
+
+    const Int64 i = static_cast<Int64>(
+      std::llround((position.x - x_min) / dx));
+
+    const Int64 j = static_cast<Int64>(
+      std::llround((position.y - y_min) / dy));
+
+    const Int64 global_id = i + j * (nx + 1);
+
+    local_ids.add(global_id);
+    local_values.add(coarse.u[node]);
+  }
+
+  UniqueArray<Int64> gathered_ids;
+  UniqueArray<Real> gathered_values;
+
+  pm->gatherVariable(local_ids.constView(), gathered_ids, root);
+  pm->gatherVariable(local_values.constView(), gathered_values, root);
+
+  if (rank == root) {
+
+    const Int64 nb_nodes = (nx + 1) * (ny + 1);
+
+    //verif
+    if (gathered_ids.size() != nb_nodes ||
+        gathered_values.size() != nb_nodes)
+      ARCANE_FATAL("Invalid number of gathered coarse nodes");
+
+    m_coarse_values_cpu.resize(nx + 1, ny + 1);
+
+    for (Int64 k = 0; k < nb_nodes; ++k) {
+
+      const Int64 global_id = gathered_ids[k];
+
+      const Int64 i = global_id % (nx + 1);
+      const Int64 j = global_id / (nx + 1);
+
+      m_coarse_values_cpu(i, j) = gathered_values[k];
+    }
+  }
+}
 
 
 ////////////////////
 void FemModulePoissonTest::_writeVtkHdf(MeshState& fine)
 {
+  fine.queue.barrier();
+
   // 1. Create the service (tied to the mesh)
   ServiceBuilder<IPostProcessorWriter> sb(subDomain());
   Ref<IPostProcessorWriter> pp =
     sb.createReference("VtkHdfV2PostProcessor", fine.mesh);
 
   // 2. Output directory (must already exist)
-  pp->setBaseDirectoryName("output/depouillement/vtkhdfv2_fine");
+  pp->setBaseDirectoryName("output/depouillement/fine");
+  
 
   // 3. Time(s) associated with this output
   RealUniqueArray times;
@@ -869,7 +919,7 @@ void FemModulePoissonTest::_writeVtkHdf(MeshState& fine)
 
   // 5. Groups to write on (allCells() for the whole mesh)
   ItemGroupList groups;
-  groups.add(allCells());
+  groups.add(fine.mesh->allCells());
   pp->setGroups(groups);
 
   // 6. Trigger the write

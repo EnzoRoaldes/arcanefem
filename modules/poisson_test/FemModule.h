@@ -248,6 +248,10 @@ class FemModulePoissonTest
     eMemoryRessource::Device // unified memory
   };
 
+  NumArray<Real, MDDim2> m_coarse_values_cpu{
+    eMemoryRessource::Host
+  };
+
   NumArray<Real, MDDim2> m_prolongation_weights{
     eMemoryRessource::Device // unified memory
   };
@@ -304,11 +308,12 @@ class FemModulePoissonTest
   void _assembleBilinear(MeshState& s, const std::function<RealMatrix<N, N>(const Cell&)>& compute_element_matrix);
 
   ///
-  void _initializeProlongationInfo(MeshState& coarse, MeshState& fine);
+  void _initializeProlongationInfo(MeshState& coarse, MeshState* fine);
   void _setInitialGuess(MeshState& fine, MeshState& coarse);
   void _buildProlongation(MeshState& fine);
-  void _transferCoarseSolutionToGpu(MeshState& coarse, MeshState& fine);     
-  void _writeVtkHdf(MeshState& fine);             
+  void _transferCoarseSolutionToGpu(MeshState& fine);     
+  void _writeVtkHdf(MeshState& fine);
+  void _gatherCoarseSolution(MeshState& coarse);       
   ///
 };
 
