@@ -62,20 +62,22 @@ startInit()
     m_fine->dofs_on_nodes.initialize(m_fine->mesh, 1);
     m_fine->matrix_format = options()->matrixFormatF();
   }
-
-  _initializeProlongationInfo(*m_coarse, m_fine.get());
-
-  if (m_fine) {
-    _buildProlongation(*m_fine);
-  }
-
-
   
   // m_dof_family = m_fine->dofs_on_nodes.dofFamily();///
   m_assemble_linear_system = options()->assembleLinearSystem();
   m_solve_linear_system = options()->solveLinearSystem();
   // m_cross_validation = options()->hasSolutionComparisonFile();
   m_petsc_flags = options()->petscFlags();
+  m_use_initial_guess = options()->useInitialGuess();
+  
+  if (m_use_initial_guess) {
+    _initializeProlongationInfo(*m_coarse, m_fine.get());
+      
+    if (m_fine) {
+      _buildProlongation(*m_fine);
+    }
+    
+  }
 
   // m_manufactured_solution_tolerance = options()->manufacturedSolutionTolerance();
   // m_manufactured_solution_name = options()->manufacturedSolution();
@@ -174,7 +176,7 @@ compute()
 
   _doStationarySolve(*m_coarse);
 
-  if (m_solve_linear_system)
+  if (m_use_initial_guess && m_solve_linear_system)
   _gatherCoarseSolution(*m_coarse);
 
   if (m_fine) {
@@ -220,10 +222,9 @@ _doStationarySolve(MeshState& s)
 
   if(m_solve_linear_system){
 
-    // if(m_initial_guess)
-      if (&s == m_fine.get())
-        _setInitialGuess(s, *m_coarse);
-
+    if (m_use_initial_guess && &s == m_fine.get())
+      _setInitialGuess(s, *m_coarse);
+    
     _solve(s);
     _updateVariables(s);
 

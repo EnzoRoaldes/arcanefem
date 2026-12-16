@@ -47,6 +47,10 @@
       <description>Boolean to enable linear system assembly.</description>
     </simple>
 
+    <simple name="use-initial-guess" type="bool" default="true" optional="true">
+      <description>Boolean to use an initial guess provided by first solve.</description>
+    </simple>
+
     <!-- <simple name="manufactured-solution-tolerance" type="real" default="1.0e-1" optional="true">
       <description>Maximum L2 error accepted for manufactured-solution tests.</description>
     </simple>

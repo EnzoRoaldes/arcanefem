@@ -308,6 +308,8 @@ class FemModulePoissonTest
   void _assembleBilinear(MeshState& s, const std::function<RealMatrix<N, N>(const Cell&)>& compute_element_matrix);
 
   ///
+  bool m_use_initial_guess = true;
+  
   void _initializeProlongationInfo(MeshState& coarse, MeshState* fine);
   void _setInitialGuess(MeshState& fine, MeshState& coarse);
   void _buildProlongation(MeshState& fine);
