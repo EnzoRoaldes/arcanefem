@@ -42,11 +42,11 @@
 #include "IArcaneFemBC.h"
 #include "BSRFormat.h"
 #include "FemUtils.h"
-#include "ManufacturedSolutions.h"
 
 #include "Fem_axl.h"
 
 ///
+#include <cstdio>
 #include <memory>
 #include <arcane/core/VariableBuildInfo.h>
 #include <arcane/accelerator/core/Runner.h>
@@ -114,14 +114,6 @@ struct MeshState
   MeshState& operator=(const MeshState&) = delete;
 };
 
-struct CoarseCellNodes
-{
-  // UID des noeuds sur le maillage fin
-  Int64 bottom_left;
-  Int64 bottom_right;
-  Int64 top_right;
-  Int64 top_left;
-};
 
 struct CartesianGridInfo
 {
@@ -133,6 +125,9 @@ struct CartesianGridInfo
   Real y_min = 0.0;
   Real y_max = 0.0;
 
+  Int32 part_x =0;
+  Int32 part_y =0;
+  
   Real dx() const
   {
     return (x_max - x_min) / static_cast<Real>(nx);
@@ -158,6 +153,19 @@ struct ProlongationInfo
   {
     return fine.ny / coarse.ny;
   }
+};
+
+struct CommunicationInfo
+{
+  UniqueArray<Int32> masters;
+  std::vector<UniqueArray<Int32>> workers;
+  std::vector<Ref<IParallelMng>> communicators;
+  
+  Int64 local_nx = 0;
+  Int64 local_ny = 0;
+
+  Real x_min_local = 0.0;
+  Real y_min_local = 0.0;
 };
 ///
 
@@ -257,6 +265,7 @@ class FemModulePoissonTest
   };
 
   ProlongationInfo m_prolongation_info;
+  CommunicationInfo m_communication;
   ///
 
   // BSRFormat m_bsr_format;
@@ -315,7 +324,8 @@ class FemModulePoissonTest
   void _buildProlongation(MeshState& fine);
   void _transferCoarseSolutionToGpu(MeshState& fine);     
   void _writeVtkHdf(MeshState& fine);
-  void _gatherCoarseSolution(MeshState& coarse);       
+  void _gatherCoarseSolution(MeshState& coarse);
+  void _createSubCommunicator(Int32 coarse_part_x, Int32 coarse_part_y, Int32 fine_part_x, Int32 fine_part_y);
   ///
 };
 

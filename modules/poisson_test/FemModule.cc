@@ -42,9 +42,6 @@ startInit()
   IMesh* fine_mesh = fine_handle ? fine_handle->mesh() : nullptr;
 
   auto* coarse_info = ICartesianMeshGenerationInfo::getReference(coarse_mesh, false);
-  const auto coarse_counts = coarse_info->globalNbCells();
-  const Int64 coarse_nx = coarse_counts[0];
-  const Int64 coarse_ny = coarse_counts[1];
 
   ax::Runner cpu_runner(ax::eExecutionPolicy::Sequential);
   m_coarse = std::make_unique<MeshState>(coarse_mesh, traceMng(), cpu_runner);
@@ -53,9 +50,6 @@ startInit()
 
   if (fine_mesh) {
     auto* fine_info = ICartesianMeshGenerationInfo::getReference(fine_mesh, false);
-    const auto fine_counts = fine_info->globalNbCells();
-    const Int64 fine_nx = fine_counts[0];
-    const Int64 fine_ny = fine_counts[1];
 
     auto* gpu_runner = subDomain()->acceleratorMng()->defaultRunner();
     m_fine = std::make_unique<MeshState>(fine_mesh, traceMng(), *gpu_runner);
@@ -70,13 +64,28 @@ startInit()
   m_petsc_flags = options()->petscFlags();
   m_use_initial_guess = options()->useInitialGuess();
   
-  if (m_use_initial_guess) {
+  if (m_use_initial_guess && m_solve_linear_system) {
     _initializeProlongationInfo(*m_coarse, m_fine.get());
+      
+    auto* pm = m_coarse->mesh->parallelMng();
+
+    const auto& coarse = m_prolongation_info.coarse;
+    const auto& fine = m_prolongation_info.fine;
+
+    // Communicate fine mesh partitioning to all CPU ranks
+    const Int32 fine_part_x = pm->reduce(
+      Parallel::ReduceMax, m_fine ? Int32(fine.part_x) : Int32(0));
+
+    const Int32 fine_part_y = pm->reduce(
+      Parallel::ReduceMax, m_fine ? Int32(fine.part_y) : Int32(0));
+
+    _createSubCommunicator(
+      coarse.part_x, coarse.part_y,
+      fine_part_x, fine_part_y);
       
     if (m_fine) {
       _buildProlongation(*m_fine);
     }
-    
   }
 
   // m_manufactured_solution_tolerance = options()->manufacturedSolutionTolerance();
@@ -678,11 +687,15 @@ _applyProlongation(MeshState& coarse, MeshState& fine)
 
   // Copier les paramètres nécessaires pour le noyau GPU.
   const auto& grid = m_prolongation_info.coarse;
+  const auto& comm = m_communication;
 
-  const Int64 coarse_nx = grid.nx;
-  const Int64 coarse_ny = grid.ny;
-  const Real x_min = grid.x_min;
-  const Real y_min = grid.y_min;
+  // Paramètres locaux au domaine GPU
+  const Int64 coarse_nx = comm.local_nx;
+  const Int64 coarse_ny = comm.local_ny;
+  const Real x_min = comm.x_min_local;
+  const Real y_min = comm.y_min_local;
+
+  // Paramètres globaux, communs à tous les GPU
   const Real coarse_dx = grid.dx();
   const Real coarse_dy = grid.dy();
 
@@ -829,6 +842,9 @@ _initializeProlongationInfo(MeshState& coarse, MeshState* fine)
     grid.y_min = origin.y;
     grid.y_max = origin.y + length.y;
 
+    grid.part_x = mesh_info->nbSubDomains()[0];
+    grid.part_y = mesh_info->nbSubDomains()[1];
+
     return grid;
   };
 
@@ -861,14 +877,14 @@ _gatherCoarseSolution(MeshState& coarse)
   info() << "[ArcaneFem-Info] Started module _gatherCoarseSolution()";
   Real elapsedTime = platform::getRealTime();
 
-  auto* pm = coarse.mesh->parallelMng();
-  const Int32 rank = pm->commRank();
-  const Int32 root = 0;
-
+  auto& comm = m_communication;
   const auto& grid = m_prolongation_info.coarse;
 
+  const Int32 rank = coarse.mesh->parallelMng()->commRank();
+  const Int32 nb_gpu = comm.masters.size();
+
   const Int64 nx = grid.nx;
-  const Int64 ny = grid.ny;
+  // const Int64 ny = grid.ny;
 
   const Real x_min = grid.x_min;
   const Real y_min = grid.y_min;
@@ -876,8 +892,15 @@ _gatherCoarseSolution(MeshState& coarse)
   const Real dx = grid.dx();
   const Real dy = grid.dy();
 
+  // 1. Prepare local coarse solution
   UniqueArray<Int64> local_ids;
   UniqueArray<Real> local_values;
+
+  auto* mesh_info =
+    ICartesianMeshGenerationInfo::getReference(coarse.mesh, false);
+
+  const auto offsets = mesh_info->ownCellOffsets();
+  const auto counts = mesh_info->ownNbCells();
 
   local_ids.reserve(coarse.mesh->ownNodes().size());
   local_values.reserve(coarse.mesh->ownNodes().size());
@@ -889,7 +912,6 @@ _gatherCoarseSolution(MeshState& coarse)
 
     const Int64 i = static_cast<Int64>(
       std::llround((position.x - x_min) / dx));
-
     const Int64 j = static_cast<Int64>(
       std::llround((position.y - y_min) / dy));
 
@@ -899,37 +921,146 @@ _gatherCoarseSolution(MeshState& coarse)
     local_values.add(coarse.u[node]);
   }
 
-  UniqueArray<Int64> gathered_ids;
-  UniqueArray<Real> gathered_values;
+  // Empty contribution for a Master that is not a Worker
+  UniqueArray<Int64> empty_ids;
+  UniqueArray<Real> empty_values;
 
-  pm->gatherVariable(local_ids.constView(), gathered_ids, root);
-  pm->gatherVariable(local_values.constView(), gathered_values, root);
+  // 2. Iterate over GPU sub-communicators
+  for (Int32 gpu = 0; gpu < nb_gpu; ++gpu) {
 
-  if (rank == root) {
+    auto* pm = comm.communicators[gpu].get();
 
-    const Int64 nb_nodes = (nx + 1) * (ny + 1);
+    // Skip groups to which this rank does not belong
+    if (!pm)
+      continue;
 
-    //verif
-    if (gathered_ids.size() != nb_nodes ||
-        gathered_values.size() != nb_nodes)
-      ARCANE_FATAL("Invalid number of gathered coarse nodes");
+    const bool is_master = (rank == comm.masters[gpu]);
 
-    m_coarse_values_cpu.resize(nx + 1, ny + 1);
+    const bool is_worker =
+      std::find(comm.workers[gpu].begin(),
+                comm.workers[gpu].end(),
+                rank) != comm.workers[gpu].end();
 
-    for (Int64 k = 0; k < nb_nodes; ++k) {
+    // Retrieve the Master's local rank
+    const Int32 root = pm->reduce(
+      Parallel::ReduceMax,
+      is_master ? pm->commRank() : Int32(-1));
+    /// Here I should consider that rank 0 is the master
+
+    if (root < 0)
+      ARCANE_FATAL("Missing Master for GPU {0}", gpu);
+
+    UniqueArray<Int64> gathered_ids;
+    UniqueArray<Real> gathered_values;
+
+    // 3. Gather the coarse solution
+    pm->gatherVariable(
+      is_worker ? local_ids.constView() : empty_ids.constView(),
+      gathered_ids, root);
+
+    pm->gatherVariable(
+      is_worker ? local_values.constView() : empty_values.constView(),
+      gathered_values, root);
+
+    // 4. Only the Master reconstructs the solution
+    if (!is_master)
+      continue;
+
+    // 5. Find the bounds of the gathered domain
+    Int64 i_min = grid.nx;
+    Int64 j_min = grid.ny;
+    Int64 i_max = 0;
+    Int64 j_max = 0;
+
+    for (Int64 global_id : gathered_ids) {
+
+      const Int64 i = global_id % (nx + 1);
+      const Int64 j = global_id / (nx + 1);
+
+      i_min = std::min(i_min, i);
+      j_min = std::min(j_min, j);
+      i_max = std::max(i_max, i);
+      j_max = std::max(j_max, j);
+    }
+
+    
+    // 6. Store local offsets and dimensions
+    comm.local_nx = i_max - i_min;
+    comm.local_ny = j_max - j_min;
+    comm.x_min_local = x_min + i_min * dx;
+    comm.y_min_local = y_min + j_min * dy;
+
+    m_coarse_values_cpu.resize(
+      comm.local_nx + 1,
+      comm.local_ny + 1);
+
+    // 7. Reconstruct the local coarse solution
+    for (Int64 k = 0; k < gathered_ids.size(); ++k) {
 
       const Int64 global_id = gathered_ids[k];
 
       const Int64 i = global_id % (nx + 1);
       const Int64 j = global_id / (nx + 1);
 
-      m_coarse_values_cpu(i, j) = gathered_values[k];
+      m_coarse_values_cpu(i - i_min, j - j_min)
+        = gathered_values[k];
     }
   }
 
   info() << "[ArcaneFem-Info] Ended module _gatherCoarseSolution()";
   elapsedTime = platform::getRealTime() - elapsedTime;
-  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(),"gather-coarse", elapsedTime);
+  ArcaneFemFunctions::GeneralFunctions::printArcaneFemTime(traceMng(), "gather-coarse", elapsedTime);
+}
+
+void FemModulePoissonTest::
+_createSubCommunicator(Int32 coarse_part_x, Int32 coarse_part_y,
+                       Int32 fine_part_x, Int32 fine_part_y)
+{
+  auto* pm = m_coarse->mesh->parallelMng();
+
+  const Int32 size = pm->commSize();
+
+  const Int32 rx = coarse_part_x / fine_part_x;
+  const Int32 ry = coarse_part_y / fine_part_y;
+
+  const Int32 nb_cpu = coarse_part_x * coarse_part_y;
+  const Int32 nb_gpu = fine_part_x * fine_part_y;
+  const Int32 subset_ratio = nb_cpu / nb_gpu;
+
+  auto getGpuId = [&](Int32 r) {
+    const Int32 ic = r % coarse_part_x;
+    const Int32 jc = r / coarse_part_x;
+
+    return (ic / rx) + (jc / ry) * fine_part_x;
+  };
+
+  auto& comm = m_communication;
+
+  comm.masters.resize(nb_gpu);
+  comm.workers.resize(nb_gpu);
+  comm.communicators.resize(nb_gpu);
+
+  for (Int32 gpu = 0; gpu < nb_gpu; ++gpu) {
+
+    const Int32 master = gpu * subset_ratio;
+    comm.masters[gpu] = master;
+
+    UniqueArray<Int32> members;
+    members.add(master);
+
+    for (Int32 r = 0; r < size; ++r) {
+      if (getGpuId(r) == gpu) {
+
+        comm.workers[gpu].add(r);
+
+        if (r != master)
+          members.add(r);
+      }
+    }
+
+    comm.communicators[gpu] =
+      pm->createSubParallelMngRef(members.constView());
+  }
 }
 
 
