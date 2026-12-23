@@ -318,6 +318,7 @@ class FemModulePoissonTest
 
   ///
   bool m_use_initial_guess = true;
+  Int32 m_nb_repetitions = 1;
   
   void _initializeProlongationInfo(MeshState& coarse, MeshState* fine);
   void _setInitialGuess(MeshState& fine, MeshState& coarse);

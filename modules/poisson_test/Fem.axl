@@ -51,6 +51,10 @@
       <description>Boolean to use an initial guess provided by first solve.</description>
     </simple>
 
+    <simple name="solve-repetitions" type="int32" default="1">
+      <description>Number of repeated linear system solves.</description>
+    </simple>
+
     <!-- <simple name="manufactured-solution-tolerance" type="real" default="1.0e-1" optional="true">
       <description>Maximum L2 error accepted for manufactured-solution tests.</description>
     </simple>

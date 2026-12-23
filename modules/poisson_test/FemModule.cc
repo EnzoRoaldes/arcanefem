@@ -63,6 +63,7 @@ startInit()
   // m_cross_validation = options()->hasSolutionComparisonFile();
   m_petsc_flags = options()->petscFlags();
   m_use_initial_guess = options()->useInitialGuess();
+  m_nb_repetitions = options()->solveRepetitions();
   
   if (m_use_initial_guess && m_solve_linear_system) {
     _initializeProlongationInfo(*m_coarse, m_fine.get());
@@ -224,23 +225,29 @@ _doStationarySolve(MeshState& s)
 {
   _getMaterialParameters(s);
 
-  if(m_assemble_linear_system){
+  if (m_assemble_linear_system) {
     _assembleBilinearOperator(s);
     _assembleLinearOperator(s);
   }
 
-  if(m_solve_linear_system){
+  if (m_solve_linear_system) {
 
-    if (m_use_initial_guess && &s == m_fine.get())
-      _setInitialGuess(s, *m_coarse);
-    
-    _solve(s);
+    for (Int32 i = 0; i < m_nb_repetitions; ++i) {
+      
+      if (&s == m_fine.get() && m_use_initial_guess) 
+        _setInitialGuess(s, *m_coarse);
+      else
+        s.linear_system.solutionVariable().fill(0.0);
+
+      _solve(s);
+    }
+
     _updateVariables(s);
 
     if (&s == m_fine.get())
       _writeVtkHdf(s);
   }
-  
+
   // if(m_cross_validation){
   //   _validateResults(s);
   // }
